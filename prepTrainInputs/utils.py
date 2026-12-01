@@ -3,6 +3,8 @@
 This program was produced under U.S. Government contract 89233218CNA000001 for Los Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC for the U.S. Department of Energy/National Nuclear Security Administration. All rights in the program are reserved by Triad National Security, LLC, and the U.S. Department of Energy/National Nuclear Security Administration. The Government is granted for itself and others acting on its behalf a nonexclusive, paid-up, irrevocable worldwide license in this material to reproduce, prepare. derivative works, distribute copies to the public, perform publicly and display publicly, and to permit others to do so.
 """
 
+from __future__ import annotations
+
 # Standard library
 import json
 import logging
@@ -19,7 +21,7 @@ import zipfile
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed, ProcessPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from glob import glob
 from itertools import combinations
 from pathlib import Path
@@ -67,7 +69,23 @@ import shapely
 from functools import partial
 from shapely.geometry import mapping
 from shapely.geometry.base import BaseGeometry
+
 #TODO: remove unnecessary imports
+
+
+
+
+# Official USGS WESM GeoPackage (verify this URL is still current)
+WESM_URL = "https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/metadata/WESM.gpkg"
+
+_EMPTY_DATES = {
+    "collect_start": None, "collect_end": None, "year": None,
+    "ql": None, "wesm_workunit": None, "date_source": None,
+}
+_YEAR_RE = re.compile(r"(?<!\d)(20[0-4]\d|199\d)(?!\d)")
+_GPS_EPOCH = datetime(1980, 1, 6, tzinfo=timezone.utc)
+
+
 
 
 def saveRasterToUTM(rasterPath, epsg, savePath):
@@ -1454,7 +1472,6 @@ def tileAlphaEarth(
         resampling: Resampling method (default 'cubic')
         expected_bands: Expected band count for validation (default 64)
     """
-    from pathlib import Path
     
     # Delegate to existing tileRaster
     tileRaster(
@@ -1780,11 +1797,263 @@ def normDEMs(src_path, dst_path):
             except Exception as e:
                 print(f"Error normalizing {filename}: {e}")
 
-def findLidarResources(
+
+# ----------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------
+def _name_keys(s: Any) -> List[str]:
+    """Normalized match keys; also strips a trailing 'LAS<year>' delivery suffix."""
+    k = _norm_key(s)
+    if not k:
+        return []
+    return list({k, re.sub(r"las\d{4}$", "", k)} - {""})
+
+
+def _norm_key(s: Any) -> Optional[str]:
+    """Normalize a project/workunit name for matching."""
+    if not isinstance(s, str) or not s.strip():
+        return None
+    s = re.sub(r"^usgs_lpc_", "", s.strip().lower())
+    return re.sub(r"[^a-z0-9]+", "", s) or None
+
+
+def _dates_info(start, end, source, ql=None, workunit=None) -> Dict[str, Any]:
+    """Build the standard date dict. `year` = year of the latest collection."""
+    start = pd.to_datetime(start, errors="coerce")
+    end = pd.to_datetime(end, errors="coerce")
+    ref = end if pd.notna(end) else start
+    return {
+        "collect_start": start.date().isoformat() if pd.notna(start) else None,
+        "collect_end": end.date().isoformat() if pd.notna(end) else None,
+        "year": int(ref.year) if pd.notna(ref) else None,
+        "ql": ql,
+        "wesm_workunit": workunit,
+        "date_source": source,
+    }
+
+
+def _load_wesm(wesm, bounds) -> gpd.GeoDataFrame:
+    """
+    Load WESM restricted to a bounding box (EPSG:4326 bounds).
+    `wesm` may be a local path, a URL, or an already-loaded GeoDataFrame.
+    """
+    if isinstance(wesm, gpd.GeoDataFrame):
+        g = wesm.copy()
+    else:
+        src = str(wesm)
+        if src.startswith(("http://", "https://")):
+            src = "/vsicurl/" + src          # range-reads; no full download
+        bbox = gpd.GeoSeries([box(*bounds)], crs=4326)
+        g = gpd.read_file(src, bbox=bbox)
+
+    g.columns = [c.lower() for c in g.columns]
+    g = g[g.geometry.notna() & ~g.geometry.is_empty].copy()
+    g["geometry"] = g.geometry.make_valid()
+    g = g.to_crs(4326)
+
+    for c in ("collect_start", "collect_end"):
+        g[c] = pd.to_datetime(g.get(c), errors="coerce")
+    return g.reset_index(drop=True)
+
+
+def _build_wesm_lookup(wesm_gdf: gpd.GeoDataFrame) -> Dict[str, set]:
+    """Map normalized names (workunit, project, LPC folder) -> WESM row indices."""
+    lookup: Dict[str, set] = {}
+    for i, row in wesm_gdf.iterrows():
+        raw = [row.get("workunit"), row.get("project")]
+        link = row.get("lpc_link")
+        if isinstance(link, str) and link:
+            raw.append(urlparse(link).path.rstrip("/").split("/")[-1])
+        for r in raw:
+            for k in _name_keys(r):
+                lookup.setdefault(k, set()).add(i)
+    return lookup
+
+
+def _from_wesm(name, resource_geom, aoi_geom, wesm_gdf, lookup,
+               min_aoi_frac=0.05) -> Optional[Dict[str, Any]]:
+    """
+    Pick the single WESM work unit that (a) covers the AOI and
+    (b) belongs to this EPT resource. Dates come from that one unit only.
+    """
+    aoi_p = gpd.GeoSeries([aoi_geom], crs=4326).to_crs(6933).iloc[0]
+    if aoi_p.area == 0:                       # point/line AOI
+        aoi_p = aoi_p.buffer(1)
+
+    cand = wesm_gdf[wesm_gdf.intersects(aoi_geom)].copy()
+    if cand.empty:
+        return None
+    cand_p = cand.to_crs(6933).geometry
+    cand["_aoi_frac"] = cand_p.intersection(aoi_p).area / aoi_p.area
+    cand = cand[cand["_aoi_frac"] >= min_aoi_frac]
+    if cand.empty:
+        return None
+
+    named_idx = {i for k in _name_keys(name) for i in lookup.get(k, ())}
+    named = cand[cand.index.isin(named_idx)]
+    if not named.empty:
+        pool, source = named.copy(), "WESM:name+AOI"
+        pool["_res_frac"] = 1.0
+    else:
+        res_p = gpd.GeoSeries([resource_geom], crs=4326).to_crs(6933).iloc[0]
+        cp = cand.to_crs(6933).geometry
+        cand["_res_frac"] = cp.intersection(res_p).area / cp.area
+        pool = cand[cand["_res_frac"] >= 0.5].copy()
+        source = "WESM:spatial+AOI"
+        if pool.empty:
+            return None                       # don't guess; let fallbacks run
+
+    pool["_score"] = pool["_aoi_frac"] * pool["_res_frac"]
+    best = pool.loc[pool["_score"].idxmax()]
+
+    info = _dates_info(best["collect_start"], best["collect_end"], source,
+                       ql=best.get("ql"), workunit=best.get("workunit"))
+    info["wesm_aoi_coverage"] = round(float(best["_aoi_frac"]), 2)
+    info["n_units_in_aoi"] = len(pool)
+    info["years_in_aoi"] = sorted({int(y) for y in pool["collect_end"].dt.year.dropna()})
+    return info
+
+
+def _gps_to_dt(t: Optional[float]) -> Optional[datetime]:
+    """Adjusted Standard GPS Time -> UTC datetime. Week-seconds can't be dated."""
+    if t is None or t <= 604_800:
+        return None
+    if t < 1e9:
+        t += 1e9
+    return _GPS_EPOCH + timedelta(seconds=float(t))
+
+
+def _from_ept_gps(url: Optional[str], timeout: int = 20) -> Optional[Dict[str, Any]]:
+    """One small request: read GpsTime min/max from ept.json schema stats."""
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=timeout)
+        r.raise_for_status()
+        schema = r.json().get("schema", [])
+    except Exception:
+        return None
+    for dim in schema:
+        if dim.get("name") == "GpsTime":
+            d0, d1 = _gps_to_dt(dim.get("minimum")), _gps_to_dt(dim.get("maximum"))
+            now = datetime.now(timezone.utc).year
+            if d0 and d1 and 2000 <= d0.year <= now and 2000 <= d1.year <= now:
+                return _dates_info(d0, d1, "ept.json:GpsTime")
+    return None
+
+
+def _from_name(name: Optional[str]) -> Optional[Dict[str, Any]]:
+    years = sorted({int(y) for y in _YEAR_RE.findall(name or "")})
+    if not years:
+        return None
+    out = dict(_EMPTY_DATES)
+    out.update(year=years[-1], date_source="name")
+    return out
+
+
+def _ept_crs(meta: dict) -> Optional[CRS]:
+    srs = meta.get("srs", {}) or {}
+    if srs.get("wkt"):
+        return CRS.from_wkt(srs["wkt"])
+    if srs.get("authority") and srs.get("horizontal"):
+        return CRS.from_user_input(f'{srs["authority"]}:{srs["horizontal"]}')
+    return None
+
+
+def _sample_locations(aoi_geom, mode="corners", inset=0.05):
+    """(lon, lat) sample points from the AOI bbox; corners are inset slightly."""
+    minx, miny, maxx, maxy = aoi_geom.bounds
+    dx, dy = (maxx - minx) * inset, (maxy - miny) * inset
+    center = ((minx + maxx) / 2, (miny + maxy) / 2)
+    corners = [(minx + dx, miny + dy), (minx + dx, maxy - dy),
+               (maxx - dx, miny + dy), (maxx - dx, maxy - dy)]
+    pts = {"center": [center], "corners": corners, "all": [center] + corners}[mode]
+    return list(dict.fromkeys(pts))           # dedupe (point AOIs collapse to one)
+
+
+def _gps_to_datetimes(t) -> pd.DatetimeIndex:
+    """Adjusted/standard GPS seconds -> DatetimeIndex (week-seconds are dropped)."""
+    t = np.asarray(t, dtype="float64")
+    t = t[t > 604_800]
+    if t.size == 0:
+        return pd.DatetimeIndex([])
+    t = np.where(t < 1e9, t + 1e9, t)         # adjusted -> standard GPS time
+    dt = pd.to_datetime(t, unit="s", origin=pd.Timestamp("1980-01-06"))
+    return dt[(dt.year >= 2000) & (dt.year <= datetime.now().year)]
+
+
+def _read_gps_window(url, x, y, half, resolution):
+    """GpsTime array for a small window. Empty array = no points; None = error."""
+    import pdal
+    opts = {"type": "readers.ept", "filename": url,
+            "bounds": f"([{x - half},{x + half}],[{y - half},{y + half}])"}
+    if resolution:
+        opts["resolution"] = resolution
+    try:
+        pipe = pdal.Pipeline(json.dumps([opts]))
+        if pipe.execute() == 0:
+            return np.array([])
+        return pipe.arrays[0]["GpsTime"]
+    except Exception:
+        return None
+
+
+def _from_ept_samples(url, aoi_geom_4326, mode="corners", window_m=20.0,
+                      resolution=2.0, timeout=30) -> Optional[Dict[str, Any]]:
+    """
+    Sample a few tiny windows inside the AOI bbox. Returns dates from the
+    points themselves plus coverage diagnostics, or None if nothing could be read.
+    """
+    try:
+        meta = requests.get(url, timeout=timeout).json()
+        crs = _ept_crs(meta)
+        if crs is None:
+            return None
+        tf = Transformer.from_crs(4326, crs, always_xy=True)
+        half = (window_m / 2) / 111_000 if crs.is_geographic else \
+               (window_m / 2) / (crs.axis_info[0].unit_conversion_factor or 1.0)
+    except Exception:
+        return None
+
+    locs = _sample_locations(aoi_geom_4326, mode)
+    with_points, failed, dated = 0, 0, []
+    for lon, lat in locs:
+        x, y = tf.transform(lon, lat)
+        t = _read_gps_window(url, x, y, half, resolution)
+        if t is None:
+            failed += 1
+        elif t.size > 0:
+            with_points += 1
+            dt = _gps_to_datetimes(t)
+            if len(dt):
+                dated.append(dt)
+
+    if failed == len(locs):                   # nothing readable: let fallbacks run
+        return None
+
+    info = dict(_EMPTY_DATES)
+    if dated:
+        allt = pd.DatetimeIndex(np.concatenate([d.values for d in dated]))
+        info = _dates_info(allt.min(), allt.max(), "EPT:GpsTime(samples)")
+        info["sampled_years"] = sorted({int(y) for y in allt.year})
+    info.update(samples_with_points=with_points, samples_total=len(locs),
+                samples_failed=failed, covers_aoi=(with_points == len(locs)))
+    return info
+
+
+# ----------------------------------------------------------------------
+# Main function
+# ----------------------------------------------------------------------
+def findLidarResourcesWESM(
     train_shp: str | Path,
     catalog_geojson: str | Path | dict,
     return_full: bool = False,
-    verbose: bool = False
+    verbose: bool = False,
+    include_dates: bool = True,
+    wesm: Union[str, Path, gpd.GeoDataFrame, None] = WESM_URL,
+    ept_fallback: bool = True,
+    sample_points: Optional[str] = "corners",       # "center" | "corners" | "all" | None
+    min_overlap: float = 0.01,
 ) -> List[Union[str, Dict[str, Any]]]:
     """
     Search a catalog GeoJSON (FeatureCollection) for resources whose
@@ -1794,15 +2063,24 @@ def findLidarResources(
     ----------
     train_shp : path to AOI vector (any format readable by GeoPandas)
     catalog_geojson : path to the catalog GeoJSON *or* an already-loaded dict
-    return_full : if True, return list of dicts with name/url/id/count/bounds
-                   and optional date; else list of URLs
+    return_full : if True, return list of dicts; else list of URLs
     verbose : print a few debug lines
+    include_dates : (return_full only) attach acquisition dates/year
+    wesm : USGS WESM GeoPackage as a local path (fastest), URL, or GeoDataFrame.
+           Set to None to skip WESM.
+    ept_fallback : for resources WESM can't date, read GpsTime stats from ept.json
 
     Returns
     -------
-    List[str]            (URLs)                     if return_full=False (default)
-    List[Dict[str, Any]] (name/url/id/count/bounds and optional date)
-                         if return_full=True
+    List[str]            (URLs) if return_full=False (default)
+    List[Dict[str, Any]] if return_full=True, with keys:
+        name, url, id, count, bounds,
+        collect_start, collect_end  (ISO dates or None),
+        year                        (year of latest collection, or None),
+        ql                          (lidar quality level(s) from WESM, if matched),
+        wesm_workunit               (matched WESM work unit(s), for traceability),
+        date_source                 ('WESM:name' | 'WESM:spatial' |
+                                     'ept.json:GpsTime' | 'name' | None)
     """
 
     # --- 1) Load AOI and normalize to EPSG:4326
@@ -1834,16 +2112,14 @@ def findLidarResources(
             shp = shape(geom)
             if shp.is_empty:
                 continue
-            feature = {
+            feats.append({
                 "name": props.get("name"),
                 "url": props.get("url"),
                 "id": props.get("id"),
                 "count": props.get("count"),
-                "geometry": shp
-            }
-            feats.append(feature)
+                "geometry": shp,
+            })
         except Exception:
-            # skip malformed features
             continue
 
     if not feats:
@@ -1856,11 +2132,23 @@ def findLidarResources(
         idx = gdf.sindex.query(aoi_union, predicate="intersects")
         candidates = gdf.iloc[idx]
     except Exception:
-        # fallback without spatial index
         aoi_bbox_poly = box(*aoi_union.bounds)
         candidates = gdf[gdf.intersects(aoi_bbox_poly)]
 
     hits = candidates[candidates.intersects(aoi_union)]
+    if hits.empty:
+        return []
+
+    # --- 3b) Fraction of the AOI covered by each resource footprint (equal-area CRS)
+    aoi_p = gpd.GeoSeries([aoi_union], crs=4326).to_crs(6933).iloc[0]
+    if aoi_p.area == 0:                        # point/line AOI
+        aoi_p = aoi_p.buffer(1)
+
+    hits = hits.copy()
+    hits_p = hits.geometry.make_valid().to_crs(6933)
+    hits["aoi_coverage"] = hits_p.intersection(aoi_p).area / aoi_p.area
+
+    hits = hits[hits["aoi_coverage"] >= min_overlap]
     if hits.empty:
         return []
 
@@ -1869,22 +2157,67 @@ def findLidarResources(
         print(f"Found {len(hits)} intersecting resources in catalog.")
         print(hits[["name", "url"]].head())
 
-    if return_full:
-        out = []
-        for _, r in hits.iterrows():
-            minx, miny, maxx, maxy = r.geometry.bounds
-            resource = {
-                "name": r["name"],
-                "url": r["url"],
-                "id": r["id"],
-                "count": r["count"],
-                "bounds": (minx, miny, maxx, maxy),
-            }
-            out.append(resource)
-        return out
+    if not return_full:
+        return hits["url"].dropna().tolist()
 
-    # default: list of URLs (strings)
-    return hits["url"].dropna().tolist()
+    # --- 4) Date resolution (only for the resources that intersect the AOI)
+    wesm_gdf, lookup = None, {}
+    if include_dates and wesm is not None:
+        try:
+            wesm_gdf = _load_wesm(wesm, aoi_union.bounds)
+            lookup = _build_wesm_lookup(wesm_gdf)
+            if verbose:
+                print(f"Loaded {len(wesm_gdf)} WESM work units in AOI region.")
+        except Exception as e:
+            if verbose:
+                print(f"WESM load failed ({e}); using fallbacks only.")
+            wesm_gdf = None
+
+    out = []
+    for _, r in hits.iterrows():
+        minx, miny, maxx, maxy = r.geometry.bounds
+        resource = {
+            "name": r["name"],
+            "url": r["url"],
+            "id": r["id"],
+            "count": r["count"],
+            "bounds": (minx, miny, maxx, maxy),
+            "aoi_coverage": round(float(r["aoi_coverage"]), 3),
+            "footprint": r.geometry,
+        }
+
+        if include_dates:
+            samp = (_from_ept_samples(r["url"], aoi_union, mode=sample_points)
+                    if sample_points else None)
+
+            no_data_here = (samp is not None and samp["samples_with_points"] == 0
+                            and samp["samples_failed"] == 0)
+
+            if samp and (samp.get("year") or no_data_here):
+                info = samp                    # dates from points, or confirmed no data
+            else:
+                # GpsTime unusable or read failed: WESM, then ept.json, then name
+                info = None
+                if wesm_gdf is not None and not wesm_gdf.empty:
+                    info = _from_wesm(r["name"], r.geometry, aoi_union, wesm_gdf, lookup)
+                if info is None and ept_fallback:
+                    info = _from_ept_gps(r["url"])
+                if info is None:
+                    info = _from_name(r["name"])
+                if info and samp:              # keep the coverage diagnostics
+                    info.update({k: samp[k] for k in
+                                 ("samples_with_points", "samples_total",
+                                  "samples_failed", "covers_aoi")})
+            resource.update(info or _EMPTY_DATES)
+
+        out.append(resource)
+
+    if verbose and include_dates:
+        print(pd.Series([o["date_source"] for o in out]).value_counts(dropna=False))
+
+    return out
+
+
 
 def genTileAnchors(
     shp_path: str,
@@ -2281,42 +2614,51 @@ def generate_chm_tiles(
 
     return results
 
-def createLidarData(train_shp, catalog_geojson, epsg, lidarTilesPath, anchors_csv, pathToRScript):
+    
+def createLidarData(train_shp, catalog_geojson, epsg, lidarTilesPath,
+                    anchors_csv, pathToRScript, pathToWESM):
 
-    lidarScans = findLidarResources(
-        train_shp, catalog_geojson, return_full=True
+    lidarScans = findLidarResourcesWESM(
+        train_shp=train_shp,
+        catalog_geojson=catalog_geojson,
+        return_full=True,
+        wesm=pathToWESM,
+        sample_points="corners",
+        verbose=True,
     )
 
     if not lidarScans:
         raise ValueError("No LiDAR datasets intersect the training area.")
 
-    alignmentYear = get_alignment_year(lidarScans)
+    # Summary table of everything that intersects the AOI
+    df = pd.DataFrame(lidarScans)
+    cols = [c for c in ["name", "year", "aoi_coverage", "collect_start", "collect_end",
+                        "ql", "date_source"] if c in df.columns]
+    print(df[cols].to_string(index=False))
 
-    selected_scans = []
-    for scan in lidarScans:
-        url = scan.get("url", "")
-        name = scan.get("name", "")
-        year_matches = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', url)
-        if not year_matches:
-            year_matches = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', name)
-        if year_matches:
-            year = int(year_matches[0])  # first year = acquisition year
-            if year == alignmentYear:
-                selected_scans.append(scan)
+    # Newest year whose resources jointly cover >= 90% of the AOI
+    print("\nCoverage by capture window:")
+    selected_scans, alignmentYear, coverage = select_scans_for_aoi(
+        lidarScans, train_shp,
+        min_coverage=0.90,
+        allow_partial=True,
+        min_fallback_coverage=0.50,
+    )
 
-    if not selected_scans:
-        raise ValueError(
-            f"No LiDAR datasets matched the selected year {alignmentYear}."
-        )
-
-    print(f"\nFiltered to {len(selected_scans)} dataset(s) from year {alignmentYear}:")
+    sel_years = sorted({_scan_year(s) for s in selected_scans})
+    print(f"\nSelected capture {sel_years[0]}-{sel_years[-1]} "
+          f"({coverage:.1%} AOI coverage), {len(selected_scans)} dataset(s):")
     for s in selected_scans:
-        print(f"  - {s.get('name') or s.get('url')}")
+        print(f"  - {s.get('name') or s.get('url')} "
+              f"[{s.get('aoi_coverage'):.0%} of AOI, "
+              f"{s.get('collect_start')} to {s.get('collect_end')}, {s.get('date_source')}]")
 
-    # Extract URLs for the downloader.
+    # URLs for the downloader
     lidar_urls = [s["url"] for s in selected_scans if s.get("url")]
+    if not lidar_urls:
+        raise ValueError("Selected LiDAR datasets have no usable URLs.")
 
-    # Generate CHM tiles using the *year‑filtered* URLs.
+    # Generate CHM tiles using the year-filtered URLs
     anchors = pd.read_csv(anchors_csv)
     generate_chm_tiles(
         epsg=epsg,
@@ -2326,44 +2668,125 @@ def createLidarData(train_shp, catalog_geojson, epsg, lidarTilesPath, anchors_cs
         r_script_path=pathToRScript,
     )
 
-    # Return the full list of intersecting scans (for any downstream use) and the
-    # alignment year that was actually used for filtering.
     return lidarScans, alignmentYear
 
 
-def get_alignment_year(lidarScans):
+def select_scans_for_aoi(
+    scans,
+    train_shp,
+    min_coverage=0.90,           # a year qualifies if its best single dataset reaches this
+    allow_partial=True,          # fall back to the best available if no year qualifies
+    min_fallback_coverage=0.50,  # ...but never accept less than this
+    verbose=True,
+):
+    """
+    Newest year first: in the first year where one dataset covers >= min_coverage
+    of the AOI, return the dataset with the most coverage.
 
+    If no year qualifies, fall back to the single dataset with the highest
+    coverage (ties -> newer), provided it reaches min_fallback_coverage.
+
+    Returns ([scan], year, coverage_fraction).
+    """
+    aoi = gpd.read_file(train_shp).to_crs(6933)
+    aoi_p = aoi.union_all() if hasattr(aoi, "union_all") else aoi.unary_union
+    if aoi_p.area == 0:                                   # point/line AOI
+        aoi_p = aoi_p.buffer(1)
+
+    # ---- Usable scans: dated, with a footprint, with points at the site
+    usable = []                                           # (year, coverage, scan)
+    for s in scans:
+        y = _scan_year(s)
+        if y is None or s.get("footprint") is None:
+            continue
+        if s.get("samples_with_points", 1) == 0:          # sampled, but no points here
+            continue
+        fp = (gpd.GeoSeries([s["footprint"]], crs=4326)
+              .make_valid().to_crs(6933).iloc[0].intersection(aoi_p))
+        cov = fp.area / aoi_p.area
+        if cov > 0:
+            usable.append((y, cov, s))
+
+    if not usable:
+        raise ValueError("No dated LiDAR scans with coverage of the AOI were found.")
+
+    def best_of(items):
+        # most coverage; near-ties (same 2 decimals) go to the later collect_end
+        return max(items, key=lambda u: (round(u[1], 2), u[2].get("collect_end") or ""))
+
+    # ---- Newest year whose best dataset reaches min_coverage
+    for y in sorted({u[0] for u in usable}, reverse=True):
+        year_items = [u for u in usable if u[0] == y]
+        _, cov, s = best_of(year_items)
+        if verbose:
+            print(f"  year {y}: best is {s.get('name')} at {cov:.1%} of AOI")
+        if cov >= min_coverage:
+            return [s], y, cov
+
+    # ---- Fallback: highest coverage overall (ties -> newer year)
+    y, cov, s = max(usable, key=lambda u: (round(u[1], 2), u[0]))
+    if not allow_partial or cov < min_fallback_coverage:
+        raise ValueError(
+            f"No single LiDAR dataset reaches {min_coverage:.0%} AOI coverage, and the "
+            f"best available ({cov:.0%}) is below the fallback minimum "
+            f"({min_fallback_coverage:.0%})."
+        )
+
+    print(f"\n[WARNING] No dataset reaches {min_coverage:.0%} of the AOI. "
+          f"Falling back to the best available: {s.get('name')} ({y}), {cov:.1%} coverage.")
+    return [s], y, cov
+
+
+
+def _scan_year(scan):
+    """Return the scan's acquisition year as an int, or None if unavailable."""
+    if not isinstance(scan, dict):
+        return None
+    year = scan.get("year")
+    if year is None:
+        return None
+    try:
+        if isinstance(year, float) and math.isnan(year):
+            return None
+        return int(year)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_alignment_year(lidarScans):
+    """
+    Return the most recent acquisition year among the provided LiDAR scans,
+    using the 'year' field produced by findLidarResourcesWESM().
+    Raises ValueError if none of the scans has a usable year.
+    """
     if not lidarScans:
-        print("Warning: No LiDAR scans provided. Using default year 2020.")
-        return 2020
+        raise ValueError("No LiDAR scans provided.")
 
     years = []
-
     for scan in lidarScans:
         if not isinstance(scan, dict):
             print(f"Warning: Expected LiDAR metadata record, got: {scan}")
             continue
 
-        # Use a friendly identifier for the log output.
         name = scan.get("name") or scan.get("url") or "<unnamed LiDAR dataset>"
+        year = _scan_year(scan)
 
-        # Prefer the URL, fall back to the name if needed.
-        url = scan.get("url", "")
-        year_matches = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', url)
-        if not year_matches:
-            year_matches = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', name)
-
-        if year_matches:
-            # Take the first year (acquisition year) when multiple appear.
-            year = int(year_matches[0])
-            years.append(year)
-            print(f"Lidar data exists: {name}; year: {year}")
-        else:
+        if year is None:
             print(f"Lidar data exists: {name}; capture date: unavailable")
+            continue
+
+        years.append(year)
+        print(
+            f"Lidar data exists: {name}; year: {year} "
+            f"({scan.get('collect_start')} to {scan.get('collect_end')}; "
+            f"source: {scan.get('date_source')})"
+        )
 
     if not years:
-        print("Warning: No LiDAR years could be extracted. Using default year 2020.")
-        return 2020
+        raise ValueError(
+            "None of the intersecting LiDAR datasets has an acquisition date. "
+            "Check WESM matching (date_source) or supply a year manually."
+        )
 
     alignment_year = max(years)
     print(f"Using maximum LiDAR year: {alignment_year}")

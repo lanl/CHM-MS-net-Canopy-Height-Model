@@ -45,6 +45,7 @@ def main():
     print(f"project_parent: {project_parent}")
     pathToLidarResources = os.path.join(project_dir, "prepTrainInputs", "resources.geojson")
     pathToRScript = os.path.join(project_parent, 'CHM-MS-net-Canopy-Height-Model', 'prepTrainInputs', 'Rutils.R')
+    pathToWESM = os.path.join(project_dir, "prepTrainInputs", "WESM.gpkg")
 
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='Prepare training data (step 1) for a list of sites')
@@ -187,12 +188,13 @@ def main():
             # createLidarData now returns both the full list of intersecting
             # scans and the alignment year that was used for filtering.
             lidarScans, alignmentYear = utils.createLidarData(
-                trainShpPath,
-                pathToLidarResources,
-                epsg,
+                train_shp=trainShpPath,
+                catalog_geojson=pathToLidarResources,
+                epsg=epsg,
                 lidarTilesPath=lidar_tiles_path,
                 anchors_csv=trainAnchorsPath,
                 pathToRScript=pathToRScript,
+                pathToWESM=pathToWESM,
             )
             utils.remove_rasters_with_nodata(lidar_tiles_path, dry_run=False)
             shutil.rmtree(os.path.join(lidar_tiles_path, '_laz_tmp'), ignore_errors=True)
