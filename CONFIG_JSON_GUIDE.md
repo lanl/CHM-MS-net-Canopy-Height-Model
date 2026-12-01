@@ -1,8 +1,8 @@
-# sites.json Configuration Guide
+# config.json Configuration Guide
 
 ## Overview
 
-The `sites.json` file provides a centralized configuration system for managing multiple sites in SatCHM. This eliminates the need to manually copy `.env` files when switching between sites.
+The `config.json` file provides a centralized configuration system for managing multiple sites in SatCHM. This eliminates the need to manually copy `.env` files when switching between sites.
 
 ## Benefits
 
@@ -18,7 +18,7 @@ The `sites.json` file provides a centralized configuration system for managing m
 
 ### Location
 ```
-/project/es14-stor/canopy/SatCHM/sites.json
+/project/es14-stor/canopy/SatCHM/config.json
 ```
 
 ### Format
@@ -59,7 +59,7 @@ The `sites.json` file provides a centralized configuration system for managing m
 
 ### 1. With Command-Line `--site` Flag (Recommended)
 
-When you use the `--site` flag, scripts automatically load configuration from `sites.json`:
+When you use the `--site` flag, scripts automatically load configuration from `config.json`:
 
 ```bash
 # Data preparation
@@ -113,7 +113,7 @@ Notes: Training completed 2026-07-28
 
 ## Adding a New Site
 
-### Step 1: Add Entry to sites.json
+### Step 1: Add Entry to config.json
 
 ```json
 {
@@ -168,7 +168,7 @@ python prepTrainInputs/main1.py --site qm
 ### Backward Compatibility
 
 `.env` files still work as a fallback:
-- If `--site` flag is provided → uses `sites.json`
+- If `--site` flag is provided → uses `config.json`
 - If no `--site` flag → falls back to `.env` file
 
 ---
@@ -176,29 +176,29 @@ python prepTrainInputs/main1.py --site qm
 ## Security
 
 ### Protected Files
-`sites.json` is added to `.gitignore` because it contains API keys.
+`config.json` is added to `.gitignore` because it contains API keys.
 
 ### Template File
-`sites.json.example` is provided as a template (tracked by git).
+`config.json.example` is provided as a template (tracked by git).
 
 ### Setup on New Machine
 ```bash
 # Copy example file
-cp sites.json.example sites.json
+cp config.json.example config.json
 
 # Edit with your API keys
-nano sites.json
+nano config.json
 ```
 
 ---
 
 ## Troubleshooting
 
-### Error: "Site 'xyz' not found in sites.json"
-**Solution:** Add the site to `sites.json` or check spelling
+### Error: "Site 'xyz' not found in config.json"
+**Solution:** Add the site to `config.json` or check spelling
 
-### Error: "sites.json not found"
-**Solution:** Create `sites.json` from `sites.json.example`
+### Error: "config.json not found"
+**Solution:** Create `config.json` from `config.json.example`
 
 ### Error: "Inference shape not found"
 **Solution:** Verify the shapefile exists in `downloads/{site}/infShp/`
@@ -263,54 +263,5 @@ Print detailed information about a site.
 print_site_info('ws')
 ```
 
----
-
-## Example sites.json
-
-```json
-{
-  "ws": {
-    "full_name": "Wesner Springs",
-    "epsg": 32613,
-    "inference_shape": "wesner_springs_area_32613.geojson",
-    "openTopoAPIkey": "your_api_key_here",
-    "notes": "Training completed 2026-07-28"
-  },
-  "qm": {
-    "full_name": "Quemazon",
-    "epsg": 32613,
-    "inference_shape": "quemazon_area_32613.geojson",
-    "openTopoAPIkey": "your_api_key_here",
-    "notes": "Training completed 2026-07-24"
-  },
-  "lm": {
-    "full_name": "Lookout Mountain",
-    "epsg": 32613,
-    "inference_shape": "lookout_mountain_area_32613.geojson",
-    "openTopoAPIkey": "your_api_key_here",
-    "notes": "Site configured, training pending"
-  }
-}
-```
-
----
-
-## Summary
-
-**Old way:**
-```bash
-cp .env_ws .env && python main1.py
-cp .env_qm .env && python main1.py
-```
-
-**New way:**
-```bash
-python main1.py --site ws
-python main1.py --site qm
-```
-
-**Much simpler!** 🎉
-
----
 
 *Last updated: 2026-07-28*

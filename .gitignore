@@ -1,8 +1,7 @@
-# google AE key
+# user-specific google AE key
 satchm-14beb9491667.json
 .env
 .env*
-sites.json
 config.json
 .clinerules
 command_reference.md
@@ -19,3 +18,4 @@ prepTrainInputs/WESM.gpkg
 <<<<<<< HEAD
 # Model symlinks (actual models stored outside repo)
 ms_net/lightning_logs/*_model
+u_net/lightning_logs/*_model
