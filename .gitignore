@@ -15,7 +15,7 @@ daily_notes.md
 \downloads
 prepTrainInputs/pca_models
 # This is a reqirement for new Lidar sourcing code
-prepTrainInputs/WSSM.gpkg
+prepTrainInputs/WESM.gpkg
 <<<<<<< HEAD
 # Model symlinks (actual models stored outside repo)
 ms_net/lightning_logs/*_model
