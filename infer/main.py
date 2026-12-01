@@ -16,7 +16,20 @@ import time
 import json
 import rasterio
 import glob
-from treelist_evaluation import evaluate_sites
+from treelist_evaluation import evaluate_sites, _extract_model_name
+
+
+def str2bool(v):
+    """Convert string to boolean for argparse."""
+    if isinstance(v, bool):
+        return v
+    if v.lower() in ('yes', 'true', 't', 'y', '1'):
+        return True
+    elif v.lower() in ('no', 'false', 'f', 'n', '0'):
+        return False
+    else:
+        raise argparse.ArgumentTypeError('Boolean value expected.')
+
 
 # import site_config from higher scope
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -74,33 +87,40 @@ def main() :
     parser.add_argument('--outlier-filter', type=int, default=None, choices=[95, 99],
                         help='Apply symmetric percentile filtering to treelist statistics (95 or 99; default: no filtering)')
     parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument('--generate-treelists', type=str2bool, nargs='?', const=True, default=True,
+                        help='Generate treelist evaluation metrics and plots (default: True)')
+    parser.add_argument('--compute-similarity', type=str2bool, nargs='?', const=True, default=True,
+                        help='Compute AEF similarity and generate comparison plots (default: True)')
 
     # Parse arguments and set up variables
     args = parser.parse_args()
     sites = args.sites
-    # Use command line args or defaults
-    SCALING_METHOD = args.scale
-    FEATHER_CONST = args.feather_const
-    NORMALIZATION_CONST = args.norm_const
-    SEED = args.seed
     pathToWeights = args.model_loc
     outlier_percentile = args.outlier_filter
-    rdsPath = None
-    if args.eval_only:
-        rdsPath = None  # placeholder – evaluation only mode not yet fully implemented
-    # Determine output directory for evaluation (default to project_parent)
-    output_dir = args.output_dir if args.output_dir else project_parent
-    sites = args.sites
+    
     # Use command line args or defaults
     SCALING_METHOD = args.scale
     NORM_CONST = args.norm_const
     FEATHER_CONST = args.feather_const
+    SEED = args.seed
+    
+    # Extract model name for output directory
+    model_name = _extract_model_name(pathToWeights)
+    
+    # Determine output directory (default to project_parent/model_name)
+    if args.output_dir is None:
+        output_dir = os.path.join(project_parent, 'treelist_metrics', model_name)
+    else:
+        output_dir = args.output_dir
+    
+    os.makedirs(output_dir, exist_ok=True)
+    print(f"Output directory: {output_dir}")
     print(f"Using scaling method: {SCALING_METHOD}")
+    
     # Optional, only needed if trying to compute CBH in treelist
     rdsPath = None
 
     # get model weights from --model-loc
-    pathToWeights = args.model_loc
     checkpoint_epoch = 'unknown'
 
     # need to read hparams.yaml to get model architecture, and ensure that all the correct site data has been generated during main1 and main2
@@ -253,6 +273,8 @@ def main() :
             tileAnchors = utils.genTileAnchors(shp_path=inf_shp_output_path, out_path=infAnchorsPath, buffer = 32)
             print(f'Saved tile anchors to {infAnchorsPath}')
 
+            """
+
             # ################## PROCESS dem DATA ###########################
 
             # fetch dem data from openTopo
@@ -400,6 +422,8 @@ def main() :
             print('Creating model lists')
             utils.makeInfList(inf_data_path, site)
             print(f'Created model lists, saved in {inf_data_path}')
+
+            """
 
             ################ RUN INFERENCE #######################
 
@@ -564,19 +588,108 @@ def main() :
         print(f"{'='*60}\n")
         
     # ----------------------------------------------------------
-    # Tree list evaluation across all processed sites (executed once after all sites)
+    # Tree list evaluation (optional)
     # ----------------------------------------------------------
-    try:
-        evaluate_sites(
-            sites=sites,
-            project_parent=project_parent,
-            model_loc=pathToWeights,
-            output_dir=output_dir,
-            outlier_percentile=outlier_percentile
-        )
-    except Exception as e:
-        print(f"Warning: Tree list evaluation failed: {e}")
-        print("Continuing without aggregated evaluation...")
+    if args.generate_treelists:
+        try:
+            evaluate_sites(
+                sites=sites,
+                project_parent=project_parent,
+                model_loc=pathToWeights,
+                output_dir=output_dir,
+                outlier_percentile=outlier_percentile
+            )
+        except Exception as e:
+            print(f"Warning: Tree list evaluation failed: {e}")
+            print("Continuing without treelist evaluation...")
+    
+    # ----------------------------------------------------------
+    # Similarity analysis (optional)
+    # ----------------------------------------------------------
+    if args.compute_similarity:
+        try:
+            from simAE import compute_similarity
+            from plot_similarity import plot_similarity_vs_error, plot_method_agreement, prepare_plot_data, ERROR_METRICS_CONFIG
+            import pandas as pd
+            
+            print(f"\n{'='*70}")
+            print("COMPUTING AEF SIMILARITY METRICS")
+            print(f"{'='*70}\n")
+            
+            # Define output path
+            sim_csv_path = os.path.join(output_dir, f"sim_{model_name}.csv")
+            
+            # Compute similarity
+            compute_similarity(
+                model_loc=pathToWeights,
+                sites=sites,
+                output_path=sim_csv_path,
+                method='both',
+            )
+            
+            print(f"\nSimilarity results saved to: {sim_csv_path}")
+            
+            # Generate method agreement plot
+            print(f"\nGenerating method agreement plot...")
+            df = pd.read_csv(sim_csv_path)
+            emd_df = df[df['method'] == 'emd'].copy().sort_values('group_idx')
+            mmd_df = df[df['method'] == 'mmd'].copy().sort_values('group_idx')
+            
+            agreement_path = os.path.join(output_dir, f"sim_method_agreement_{model_name}.png")
+            plot_method_agreement(
+                emd_df, mmd_df,
+                output_path=agreement_path,
+                figsize=(10, 10)
+            )
+            
+            # define method and metric types
+            method_types = ['emd'] #, 'mmd']
+            attribute_types = ['height'] #, 'crown']
+            # Get enabled metrics from ERROR_METRICS_CONFIG
+            metric_types = [k for k, v in ERROR_METRICS_CONFIG.items() if v.get('enabled', False)]
+            
+            # Generate similarity-vs-error plots (only if treelists were generated)
+            if args.generate_treelists:
+                print(f"\nGenerating similarity-vs-error plots...")
+                treelist_csv = os.path.join(output_dir, f"treelist_summary_{model_name}.csv")
+                
+                if os.path.exists(treelist_csv):
+                    for method in method_types:
+                        for attribute in attribute_types:
+                            for metric in metric_types:
+                                plot_path = os.path.join(
+                                    output_dir,
+                                    f"{model_name}_{attribute}_sim_{metric}_{method}.png"
+                                )
+                                
+                                plot_similarity_vs_error(
+                                    similarity_csv=sim_csv_path,
+                                    treelist_csv=treelist_csv,
+                                    attribute=attribute,
+                                    error_metric=metric,
+                                    similarity_method=method,
+                                    model_loc=pathToWeights,
+                                    output_path=plot_path,
+                                )
+                    
+                    print(f"\nSimilarity-vs-error plots saved to: {output_dir}")
+                else:
+                    print(f"Warning: Treelist CSV not found at {treelist_csv}")
+                    print("Skipping similarity-vs-error plots.")
+            else:
+                print(f"\nNote: Skipping similarity-vs-error plots (treelists not generated)")
+            
+            print(f"\n{'='*70}")
+            print("SIMILARITY ANALYSIS COMPLETE")
+            print(f"{'='*70}\n")
+            
+        except ImportError as e:
+            print(f"Warning: Could not import similarity modules: {e}")
+            print("Ensure hdbscan and ot are installed in your environment")
+        except Exception as e:
+            print(f"Warning: Similarity analysis failed: {e}")
+            import traceback
+            traceback.print_exc()
 
 # Standard multiprocessing guard
 if __name__ == "__main__":
