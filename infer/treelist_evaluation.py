@@ -32,6 +32,10 @@ import rasterio
 def _load_treelist_counts(obs_path: str, pred_path: str) -> Tuple[int, int, float]:
     """Load observation and prediction treelists and compute basic counts.
 
+    .. deprecated::
+        This function is deprecated. Use _compute_site_metrics() instead,
+        which computes counts directly along with other metrics.
+
     Parameters
     ----------
     obs_path : str
@@ -42,7 +46,7 @@ def _load_treelist_counts(obs_path: str, pred_path: str) -> Tuple[int, int, floa
     Returns
     -------
     Tuple[int, int, float]
-        (obs_count, pred_count, recovery_rate) where recovery_rate is
+        (obs_count, pred_count, count_ratio) where count_ratio is
         pred_count / obs_count * 100 (or 0.0 when obs_count is zero).
     """
     try:
@@ -55,8 +59,8 @@ def _load_treelist_counts(obs_path: str, pred_path: str) -> Tuple[int, int, floa
 
     obs_count = int(len(obs_df))
     pred_count = int(len(pred_df))
-    recovery_rate = (pred_count / obs_count * 100) if obs_count > 0 else 0.0
-    return obs_count, pred_count, recovery_rate
+    count_ratio = (pred_count / obs_count * 100) if obs_count > 0 else 0.0
+    return obs_count, pred_count, count_ratio
 
 
 def _extract_model_name(model_loc: Optional[str]) -> str:
@@ -163,9 +167,140 @@ def _compute_column_stats(
         "max": float(values.max()),
         "mean": float(values.mean()),
         "std": float(values.std()),
+        "cv": float(values.std() / values.mean()) if values.mean() != 0 else 0.0,
         "n_total": n_total,
         "n_filtered": int(n_filtered),
     }
+
+
+
+def _compute_comparison_metrics(
+    obs_stats: Optional[Dict[str, float]],
+    pred_stats: Optional[Dict[str, float]],
+) -> Optional[Dict[str, float]]:
+    """Compute distribution-level error metrics between observed and predicted.
+
+    The observed and predicted samples are UNPAIRED (trees are not matched),
+    so these metrics describe how well the predicted distribution matches the
+    observed distribution. They are not per-tree errors.
+
+    Parameters
+    ----------
+    obs_stats : dict or None
+        Observed statistics dictionary from _compute_column_stats.
+        Must contain 'mean', 'std', 'n_total'; 'q1' and 'q3' are needed
+        for the IQR overlap.
+    pred_stats : dict or None
+        Predicted statistics dictionary from _compute_column_stats.
+
+    Returns
+    -------
+    dict or None
+        Dictionary containing:
+
+        Bias
+        - mbe: Mean Bias Error (mean_pred - mean_obs), signed.
+        - relative_error_pct: MBE as a percentage of the observed mean
+          (relative bias).
+
+        Sampling uncertainty of the means
+        - sem_obs: Standard Error of the Mean, observed (std_obs / sqrt(n_obs)).
+        - sem_pred: Standard Error of the Mean, predicted.
+        - sem_diff: Propagated SEM of the difference,
+          sqrt(sem_obs^2 + sem_pred^2). Assumes independent trees, so it is
+          optimistic under spatial autocorrelation.
+
+        Distribution agreement
+        - wasserstein2_normal: 2-Wasserstein distance under a normal
+          approximation, sqrt(MBE^2 + (std_pred - std_obs)^2). In the units
+          of the variable; 0 = identical. Also a lower bound on the per-tree
+          RMSE that tree matching would give.
+        - bhattacharyya_coeff: Bhattacharyya coefficient under a normal
+          approximation. Range [0, 1]; 1 = identical distributions.
+          Penalises differences in both mean and spread.
+        - iqr_overlap: Jaccard overlap of the interquartile ranges,
+          |IQR_obs ∩ IQR_pred| / |IQR_obs ∪ IQR_pred|. Range [0, 1];
+          1 = identical IQRs, 0 = central 50% of each distribution do not
+          overlap. Non-parametric (no normality assumption).
+
+        Returns None if either stats dict is None or missing required keys.
+
+    Notes
+    -----
+    The normal-approximation metrics (wasserstein2_normal,
+    bhattacharyya_coeff) are less reliable for right-skewed variables such
+    as crown area. iqr_overlap is more robust there.
+    """
+    if not obs_stats or not pred_stats:
+        return None
+
+    required_keys = {"mean", "std", "n_total"}
+    if not (required_keys.issubset(obs_stats.keys()) and
+            required_keys.issubset(pred_stats.keys())):
+        return None
+
+    mean_obs = obs_stats["mean"]
+    mean_pred = pred_stats["mean"]
+    std_obs = obs_stats["std"]
+    std_pred = pred_stats["std"]
+    n_obs = obs_stats["n_total"]
+    n_pred = pred_stats["n_total"]
+
+    # ------------------------------------------------------------------
+    # Bias
+    # ------------------------------------------------------------------
+    # Mean Bias Error (signed difference)
+    mbe = mean_pred - mean_obs
+
+    # Relative Error (as percentage) -- i.e. relative bias
+    relative_error_pct = (mbe / mean_obs * 100.0) if mean_obs != 0 else 0.0
+
+    # ------------------------------------------------------------------
+    # Sampling uncertainty of the means
+    # ------------------------------------------------------------------
+    # Standard Error of the Mean for each distribution
+    sem_obs = std_obs / np.sqrt(n_obs) if n_obs > 0 else 0.0
+    sem_pred = std_pred / np.sqrt(n_pred) if n_pred > 0 else 0.0
+
+    # Propagated uncertainty for the difference (independent samples)
+    sem_diff = np.sqrt(sem_obs**2 + sem_pred**2)
+
+    # ------------------------------------------------------------------
+    # Distribution agreement
+    # ------------------------------------------------------------------
+    # 2-Wasserstein distance between N(mean_obs, std_obs) and
+    # N(mean_pred, std_pred). Units of the variable; 0 = identical.
+    wasserstein2 = np.sqrt(mbe**2 + (std_pred - std_obs)**2)
+
+    # Bhattacharyya coefficient for two normals. [0, 1]; 1 = identical.
+    var_sum = std_obs**2 + std_pred**2
+    if var_sum > 0:
+        bc = (np.sqrt(2.0 * std_obs * std_pred / var_sum)
+              * np.exp(-mbe**2 / (4.0 * var_sum)))
+    else:
+        bc = np.nan
+
+    # IQR overlap (Jaccard index of the two interquartile intervals). [0, 1].
+    if {"q1", "q3"}.issubset(obs_stats) and {"q1", "q3"}.issubset(pred_stats):
+        q1_o, q3_o = obs_stats["q1"], obs_stats["q3"]
+        q1_p, q3_p = pred_stats["q1"], pred_stats["q3"]
+        intersection = max(0.0, min(q3_o, q3_p) - max(q1_o, q1_p))
+        union = max(q3_o, q3_p) - min(q1_o, q1_p)
+        iqr_overlap = intersection / union if union > 0 else np.nan
+    else:
+        iqr_overlap = np.nan
+
+    return {
+        "mbe": float(mbe),
+        "relative_error_pct": float(relative_error_pct),
+        "sem_obs": float(sem_obs),
+        "sem_pred": float(sem_pred),
+        "sem_diff": float(sem_diff),
+        "wasserstein2_normal": float(wasserstein2),
+        "bhattacharyya_coeff": float(bc),
+        "iqr_overlap": float(iqr_overlap),
+    }
+
 
 
 def _mask_predicted_treelist(
@@ -260,22 +395,34 @@ def _compute_site_metrics(
 
     obs_count = int(len(obs_df))
     pred_count = int(len(pred_df))
-    recovery = (pred_count / obs_count * 100) if obs_count > 0 else 0.0
+    count_ratio = (pred_count / obs_count * 100) if obs_count > 0 else 0.0
+
+    # Compute distribution statistics
+    height_obs_stats = _compute_column_stats(obs_df, "tree_height_m", outlier_percentile)
+    height_pred_stats = _compute_column_stats(pred_df, "tree_height_m", outlier_percentile)
+    crown_obs_stats = _compute_column_stats(obs_df, "crown_area_m2", outlier_percentile)
+    crown_pred_stats = _compute_column_stats(pred_df, "crown_area_m2", outlier_percentile)
+    
+    # Compute error metrics
+    height_error_metrics = _compute_comparison_metrics(height_obs_stats, height_pred_stats)
+    crown_error_metrics = _compute_comparison_metrics(crown_obs_stats, crown_pred_stats)
 
     return {
         "site": site,
         "obs_count": obs_count,
         "pred_count": pred_count,
-        "recovery_rate": recovery,
+        "count_ratio": count_ratio,
         "coverage_mask": mask_info,
         "height_stats": {
-            "obs": _compute_column_stats(obs_df, "tree_height_m", outlier_percentile),
-            "pred": _compute_column_stats(pred_df, "tree_height_m", outlier_percentile),
+            "obs": height_obs_stats,
+            "pred": height_pred_stats,
         },
         "crown_stats": {
-            "obs": _compute_column_stats(obs_df, "crown_area_m2", outlier_percentile),
-            "pred": _compute_column_stats(pred_df, "crown_area_m2", outlier_percentile),
+            "obs": crown_obs_stats,
+            "pred": crown_pred_stats,
         },
+        "height_error_metrics": height_error_metrics,
+        "crown_error_metrics": crown_error_metrics,
         "obs_path": obs_treelist,
         "pred_path": pred_treelist,
         "pred_eval_path": masked_pred_treelist,
@@ -307,9 +454,9 @@ def _plot_tree_counts(metrics: List[Dict], output_path: str, model_name: Optiona
     sites = [m["site"] for m in metrics]
     obs_counts = [m["obs_count"] for m in metrics]
     pred_counts = [m["pred_count"] for m in metrics]
-    recovery_rates = [m["recovery_rate"] for m in metrics]
+    count_ratios = [m["count_ratio"] for m in metrics]
 
-    # Figure with two sub‑plots: counts and recovery rate
+    # Figure with two sub‑plots: counts and count ratio
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(max(10, len(sites) * 1.5), 10))
 
     # --- Counts bar chart ------------------------------------------------
@@ -339,10 +486,10 @@ def _plot_tree_counts(metrics: List[Dict], output_path: str, model_name: Optiona
     else:
         ax1.set_title("Tree Count Comparison Across Sites", fontsize=14, weight="bold", pad=20)
 
-    # --- Recovery rate bar chart -----------------------------------------
-    bars_rec = ax2.bar(x, recovery_rates, color="#06A77D", alpha=0.8)
+    # --- Count ratio bar chart -----------------------------------------
+    bars_rec = ax2.bar(x, count_ratios, color="#06A77D", alpha=0.8)
     # Colour‑code by performance thresholds
-    for bar, rate in zip(bars_rec, recovery_rates):
+    for bar, rate in zip(bars_rec, count_ratios):
         if rate >= 90:
             bar.set_color("#06A77D")  # green - excellent
         elif rate >= 70:
@@ -350,17 +497,17 @@ def _plot_tree_counts(metrics: List[Dict], output_path: str, model_name: Optiona
         else:
             bar.set_color("#D90429")  # red - needs improvement
     # Labels on top
-    for bar, rate in zip(bars_rec, recovery_rates):
+    for bar, rate in zip(bars_rec, count_ratios):
         height = bar.get_height()
         ax2.text(bar.get_x() + bar.get_width() / 2, height,
                  f"{rate:.1f}%", ha="center", va="bottom", fontsize=9)
 
     ax2.axhline(y=100, color="gray", linestyle="--", alpha=0.5, linewidth=1)
-    ax2.set_ylabel("Recovery Rate (%)", fontsize=12)
+    ax2.set_ylabel("Count Ratio (%)", fontsize=12)
     ax2.set_xlabel("Site", fontsize=12)
     ax2.set_xticks(x)
     ax2.set_xticklabels(sites, rotation=45, ha="right", fontsize=12)
-    ax2.set_title("Tree Recovery Rate by Site", fontsize=12, weight="bold", pad=10)
+    ax2.set_title("Tree Count Ratio by Site", fontsize=12, weight="bold", pad=10)
     ax2.grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
@@ -469,14 +616,186 @@ def _plot_boxplot_comparison(
     print(f"{ylabel} comparison plot saved to: {output_path}")
 
 
+def _plot_error_comparison(
+    metrics: List[Dict],
+    attribute: str,
+    output_path: str,
+    ylabel_base: str,
+    title: str,
+) -> None:
+    """Generate error bar plots showing distribution-level comparison errors.
+    
+    Creates a three-subplot figure showing:
+    1. Mean Absolute Error (MAE) with uncertainty bars
+    2. Mean Bias Error (MBE) with uncertainty bars (shows over/under-prediction)
+    3. Relative Error (%) with uncertainty bars
+    
+    Parameters
+    ----------
+    metrics : List[Dict]
+        List of metric dictionaries returned by _compute_site_metrics.
+    attribute : str
+        Attribute to plot errors for ('height_stats' or 'crown_stats').
+    output_path : str
+        Destination file for the PNG plot.
+    ylabel_base : str
+        Base label for Y-axis (e.g., "Tree Height (m)" or "Crown Area (m²)").
+    title : str
+        Overall title for the figure.
+    """
+    # Map attribute to error metrics key
+    error_key_map = {
+        "height_stats": "height_error_metrics",
+        "crown_stats": "crown_error_metrics",
+    }
+    error_key = error_key_map.get(attribute)
+    
+    if not error_key:
+        print(f"Warning: Unknown attribute '{attribute}' for error plotting.")
+        return
+    
+    # Filter to sites with valid error metrics
+    valid_metrics = [
+        metric for metric in metrics
+        if metric.get(error_key) is not None
+    ]
+    
+    if not valid_metrics:
+        print(f"Warning: No valid error metrics available for {attribute}.")
+        return
+    
+    sites = [metric["site"] for metric in valid_metrics]
+    error_data = [metric[error_key] for metric in valid_metrics]
+    
+    mbe_values = [e["mbe"] for e in error_data]
+    rel_error_values = [e["relative_error_pct"] for e in error_data]
+    sem_diff_values = [e["sem_diff"] for e in error_data]
+    
+    # Compute MAE from MBE (absolute value)
+    mae_values = [abs(mbe) for mbe in mbe_values]
+    
+    # Create figure with 3 subplots
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(max(10, len(sites) * 1.5), 12))
+    x = np.arange(len(sites))
+    width = 0.6
+    
+    # Color-coding function based on error magnitude
+    def get_error_color(value, threshold_good, threshold_moderate):
+        """Return color based on error magnitude."""
+        abs_val = abs(value)
+        if abs_val <= threshold_good:
+            return "#06A77D"  # green - good
+        elif abs_val <= threshold_moderate:
+            return "#F18F01"  # orange - moderate
+        else:
+            return "#D90429"  # red - needs improvement
+    
+    # --- Subplot 1: Mean Absolute Error (MAE) ---
+    mae_threshold_good = np.percentile(mae_values, 33)
+    mae_threshold_mod = np.percentile(mae_values, 67)
+    colors_mae = [get_error_color(v, mae_threshold_good, mae_threshold_mod) for v in mae_values]
+    
+    bars_mae = ax1.bar(x, mae_values, width, color=colors_mae, alpha=0.8, edgecolor="black")
+    ax1.errorbar(x, mae_values, yerr=sem_diff_values, fmt='none', ecolor='black', 
+                 capsize=5, capthick=2, linewidth=1.5, alpha=0.6)
+    
+    # Labels on bars
+    for i, (bar, val) in enumerate(zip(bars_mae, mae_values)):
+        height = bar.get_height()
+        ax1.text(bar.get_x() + bar.get_width() / 2, height,
+                f"{val:.2f}", ha="center", va="bottom", fontsize=9)
+    
+    ax1.set_ylabel(f"MAE - {ylabel_base}", fontsize=11)
+    ax1.set_xlabel("Site", fontsize=11)
+    ax1.set_title("Mean Absolute Error (MAE)", fontsize=12, weight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(sites, rotation=45, ha="right", fontsize=10)
+    ax1.grid(axis="y", alpha=0.3, linestyle="--")
+    
+    # --- Subplot 2: Mean Bias Error (MBE) ---
+    mbe_threshold_good = np.percentile(np.abs(mbe_values), 33)
+    mbe_threshold_mod = np.percentile(np.abs(mbe_values), 67)
+    colors_mbe = [get_error_color(v, mbe_threshold_good, mbe_threshold_mod) for v in mbe_values]
+    
+    bars_mbe = ax2.bar(x, mbe_values, width, color=colors_mbe, alpha=0.8, edgecolor="black")
+    ax2.errorbar(x, mbe_values, yerr=sem_diff_values, fmt='none', ecolor='black',
+                 capsize=5, capthick=2, linewidth=1.5, alpha=0.6)
+    
+    # Reference line at y=0
+    ax2.axhline(y=0, color="gray", linestyle="--", alpha=0.5, linewidth=1.5)
+    
+    # Labels on bars
+    for i, (bar, val) in enumerate(zip(bars_mbe, mbe_values)):
+        height = bar.get_height()
+        va = "bottom" if height >= 0 else "top"
+        y_pos = height if height >= 0 else height
+        ax2.text(bar.get_x() + bar.get_width() / 2, y_pos,
+                f"{val:.2f}", ha="center", va=va, fontsize=9)
+    
+    ax2.set_ylabel(f"MBE - {ylabel_base}", fontsize=11)
+    ax2.set_xlabel("Site", fontsize=11)
+    ax2.set_title("Mean Bias Error (MBE) - Positive = Over-prediction", fontsize=12, weight="bold")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(sites, rotation=45, ha="right", fontsize=10)
+    ax2.grid(axis="y", alpha=0.3, linestyle="--")
+    
+    # --- Subplot 3: Relative Error (%) ---
+    rel_threshold_good = np.percentile(np.abs(rel_error_values), 33)
+    rel_threshold_mod = np.percentile(np.abs(rel_error_values), 67)
+    colors_rel = [get_error_color(v, rel_threshold_good, rel_threshold_mod) for v in rel_error_values]
+    
+    # Compute relative error bars (propagate percentage uncertainty)
+    rel_error_bars = []
+    for i, metric in enumerate(valid_metrics):
+        err_metrics = metric[error_key]
+        obs_mean = metric[attribute]["obs"]["mean"]
+        if obs_mean != 0:
+            rel_sem = (err_metrics["sem_diff"] / obs_mean) * 100.0
+        else:
+            rel_sem = 0.0
+        rel_error_bars.append(rel_sem)
+    
+    bars_rel = ax3.bar(x, rel_error_values, width, color=colors_rel, alpha=0.8, edgecolor="black")
+    ax3.errorbar(x, rel_error_values, yerr=rel_error_bars, fmt='none', ecolor='black',
+                 capsize=5, capthick=2, linewidth=1.5, alpha=0.6)
+    
+    # Reference line at y=0
+    ax3.axhline(y=0, color="gray", linestyle="--", alpha=0.5, linewidth=1.5)
+    
+    # Labels on bars
+    for i, (bar, val) in enumerate(zip(bars_rel, rel_error_values)):
+        height = bar.get_height()
+        va = "bottom" if height >= 0 else "top"
+        y_pos = height if height >= 0 else height
+        ax3.text(bar.get_x() + bar.get_width() / 2, y_pos,
+                f"{val:.1f}%", ha="center", va=va, fontsize=9)
+    
+    ax3.set_ylabel("Relative Error (%)", fontsize=11)
+    ax3.set_xlabel("Site", fontsize=11)
+    ax3.set_title("Relative Error (%) - (Pred - Obs) / Obs × 100", fontsize=12, weight="bold")
+    ax3.set_xticks(x)
+    ax3.set_xticklabels(sites, rotation=45, ha="right", fontsize=10)
+    ax3.grid(axis="y", alpha=0.3, linestyle="--")
+    
+    # Overall title
+    fig.suptitle(title, fontsize=14, weight="bold", y=0.995)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"Error comparison plot saved to: {output_path}")
+
+
 def _flatten_summary_record(metric: Dict) -> Dict:
     """Flatten nested site statistics into one CSV-compatible record."""
     record = {
         "site": metric["site"],
         "obs_count": metric["obs_count"],
         "pred_count": metric["pred_count"],
-        "recovery_rate": metric["recovery_rate"],
+        "count_ratio": metric["count_ratio"],
     }
+    
+    # Add distribution statistics
     for prefix, stats_group in (
         ("height", metric.get("height_stats", {})),
         ("crown_area", metric.get("crown_stats", {})),
@@ -484,16 +803,32 @@ def _flatten_summary_record(metric: Dict) -> Dict:
         for source in ("obs", "pred"):
             stats = stats_group.get(source)
             if stats:
-                for name in ("min", "q1", "median", "q3", "max", "mean", "std", "n_total", "n_filtered"):
+                for name in ("min", "q1", "median", "q3", "max", "mean", "std", "cv", "n_total", "n_filtered"):
                     record[f"{prefix}_{source}_{name}"] = stats[name]
             else:
-                for name in ("min", "q1", "median", "q3", "max", "mean", "std", "n_total", "n_filtered"):
+                for name in ("min", "q1", "median", "q3", "max", "mean", "std", "cv", "n_total", "n_filtered"):
                     record[f"{prefix}_{source}_{name}"] = None
+    
+    # Add error metrics
+    for prefix, error_group_key in (
+        ("height", "height_error_metrics"),
+        ("crown_area", "crown_error_metrics"),
+    ):
+        error_metrics = metric.get(error_group_key)
+        if error_metrics:
+            for name in ("mbe", "relative_error_pct", "sem_obs", "sem_pred", "sem_diff",
+                         "wasserstein2_normal", "bhattacharyya_coeff", "iqr_overlap"):
+                record[f"{prefix}_{name}"] = error_metrics.get(name)
+        else:
+            for name in ("mbe", "relative_error_pct", "sem_obs", "sem_pred", "sem_diff",
+                         "wasserstein2_normal", "bhattacharyya_coeff", "iqr_overlap"):
+                record[f"{prefix}_{name}"] = None
+    
     return record
 
 
-def _write_stat_report_section(file_handle, title: str, stats_group: Dict) -> None:
-    """Write observed/predicted full statistics and differences to a report."""
+def _write_stat_report_section(file_handle, title: str, stats_group: Dict, error_metrics: Optional[Dict] = None) -> None:
+    """Write observed/predicted full statistics, differences, and error metrics to a report."""
     file_handle.write(f"{title}:\n")
     file_handle.write(f"{'Statistic':<18} {'Observed':>12} {'Predicted':>12} {'Difference':>12}\n")
     file_handle.write("-" * 58 + "\n")
@@ -501,6 +836,7 @@ def _write_stat_report_section(file_handle, title: str, stats_group: Dict) -> No
         ("Mean", "mean"),
         ("Median", "median"),
         ("Std Dev", "std"),
+        ("CV", "cv"),
         ("Min", "min"),
         ("Q1", "q1"),
         ("Q3", "q3"),
@@ -516,6 +852,21 @@ def _write_stat_report_section(file_handle, title: str, stats_group: Dict) -> No
         file_handle.write(
             f"{label + ':':<18} {observed[key]:>12.2f} {predicted[key]:>12.2f} {difference:>12.2f}\n"
         )
+    
+    # Add error metrics section if available
+    if error_metrics:
+        file_handle.write("\n")
+        file_handle.write("Error Metrics (Distribution-Level Comparison):\n")
+        file_handle.write("-" * 58 + "\n")
+        file_handle.write(f"  Mean Bias Error (MBE):            {error_metrics['mbe']:>12.2f}\n")
+        file_handle.write(f"  Relative Error (%):               {error_metrics['relative_error_pct']:>12.2f}\n")
+        file_handle.write(f"  SEM Observed:                     {error_metrics['sem_obs']:>12.4f}\n")
+        file_handle.write(f"  SEM Predicted:                    {error_metrics['sem_pred']:>12.4f}\n")
+        file_handle.write(f"  SEM Difference (propagated):      {error_metrics['sem_diff']:>12.4f}\n")
+        file_handle.write(f"  Wasserstein-2 Distance (Normal):  {error_metrics['wasserstein2_normal']:>12.4f}\n")
+        file_handle.write(f"  Bhattacharyya Coefficient [0-1]:  {error_metrics['bhattacharyya_coeff']:>12.4f}\n")
+        file_handle.write(f"  IQR Overlap (Jaccard) [0-1]:      {error_metrics['iqr_overlap']:>12.4f}\n")
+    
     file_handle.write("\n")
 
 
@@ -585,7 +936,7 @@ def evaluate_sites(
                     f"  Coverage mask: removed {mask_info['removed_pred_count']:,} "
                     f"of {mask_info['original_pred_count']:,} predicted trees"
                 )
-            print(f"  Recovery:  {site_metrics['recovery_rate']:.1f}%")
+            print(f"  Count Ratio:  {site_metrics['count_ratio']:.1f}%")
             if outlier_percentile is not None:
                 height_obs = site_metrics["height_stats"].get("obs")
                 height_pred = site_metrics["height_stats"].get("pred")
@@ -636,9 +987,31 @@ def evaluate_sites(
     )
 
     # --------------------------------------------------------
+    # Error comparison plots
+    # --------------------------------------------------------
+    height_error_plot_path = os.path.join(output_dir, f"treelist_height_ERROR_{model_name}.png")
+    _plot_error_comparison(
+        metrics_list,
+        attribute="height_stats",
+        output_path=height_error_plot_path,
+        ylabel_base="Tree Height (m)",
+        title=f"Tree Height Error Metrics - Model: {model_name}",
+    )
+
+    # crown_error_plot_path = os.path.join(output_dir, f"treelist_crown_ERROR_{model_name}.png")
+    # _plot_error_comparison(
+    #     metrics_list,
+    #     attribute="crown_stats",
+    #     output_path=crown_error_plot_path,
+    #     ylabel_base="Crown Area (m²)",
+    #     title=f"Crown Area Error Metrics - Model: {model_name}",
+    # )
+
+    # --------------------------------------------------------
     # CSV summary
     # --------------------------------------------------------
     summary_df = pd.DataFrame([_flatten_summary_record(metric) for metric in metrics_list])
+    summary_df['model_loc'] = model_loc  # Add model location for cross-referencing
     csv_path = os.path.join(output_dir, f"treelist_summary_{model_name}.csv")
     summary_df.to_csv(csv_path, index=False)
     print(f"Summary table saved to: {csv_path}")
@@ -671,17 +1044,17 @@ def evaluate_sites(
                 f"  Predicted before mask: {mask_info['original_pred_count']:,}\n"
                 f"  Predicted outside observed coverage: {mask_info['removed_pred_count']:,}\n"
             )
-            f.write(f"  Recovery:  {m['recovery_rate']:.2f}%\n\n")
-            _write_stat_report_section(f, "Tree Height (m)", m["height_stats"])
-            _write_stat_report_section(f, "Crown Area (m²)", m["crown_stats"])
+            f.write(f"  Count Ratio:  {m['count_ratio']:.2f}%\n\n")
+            _write_stat_report_section(f, "Tree Height (m)", m["height_stats"], m.get("height_error_metrics"))
+            _write_stat_report_section(f, "Crown Area (m²)", m["crown_stats"], m.get("crown_error_metrics"))
             f.write("=" * 70 + "\n")
 
         if len(metrics_list) > 1:
-            f.write("Aggregate Recovery Rate Across Sites:\n")
-            f.write(f"  Mean: {summary_df['recovery_rate'].mean():.2f}%\n")
-            f.write(f"  Std Dev: {summary_df['recovery_rate'].std():.2f}%\n")
-            f.write(f"  Min: {summary_df['recovery_rate'].min():.2f}% ({summary_df.loc[summary_df['recovery_rate'].idxmin(), 'site']})\n")
-            f.write(f"  Max: {summary_df['recovery_rate'].max():.2f}% ({summary_df.loc[summary_df['recovery_rate'].idxmax(), 'site']})\n")
+            f.write("Aggregate Count Ratio Across Sites:\n")
+            f.write(f"  Mean: {summary_df['count_ratio'].mean():.2f}%\n")
+            f.write(f"  Std Dev: {summary_df['count_ratio'].std():.2f}%\n")
+            f.write(f"  Min: {summary_df['count_ratio'].min():.2f}% ({summary_df.loc[summary_df['count_ratio'].idxmin(), 'site']})\n")
+            f.write(f"  Max: {summary_df['count_ratio'].max():.2f}% ({summary_df.loc[summary_df['count_ratio'].idxmax(), 'site']})\n")
         f.write("=" * 70 + "\n")
     print(f"Text report saved to: {report_path}\n")
 
