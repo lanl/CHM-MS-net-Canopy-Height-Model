@@ -414,7 +414,7 @@ def setup_trainer(params, site, net_dict=None, new_model=False):
         logger=logger,  # site-specific logger
         plugins=None,
         precision=precision,  # Hardware-aware: bf16-mixed > 16-mixed > 32
-        devices=1,
+        devices=[params.gpu_device],
         accelerator="gpu",
         log_every_n_steps=10,
     )
